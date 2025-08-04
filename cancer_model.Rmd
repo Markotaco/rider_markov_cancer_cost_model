@@ -1,0 +1,424 @@
+---
+title: "Cancer Model: Is The Rider Worth It?"
+author: "Mark Feijen"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::include_graphics
+```
+
+## Libraries needed
+```{r}
+library(tidyverse)
+```
+
+
+
+This will document the development of a simplistic cancer model to calculate the expected costs of healthcare in order to judge whether paying for a rider is worth it. The base model will be based on a **person of age 65 and above**. 
+
+The model used will be a static state markov chain, and the following assumptions are made:
+
+1.) The probabilities of death and cancer incidence do not change from year to year
+2.) Each state represents 5 years spent in that state, due to limited availability of data
+
+Note that the expected costs can change with different diseases. The following results only apply to cancer.
+
+Cancer incidence and 5-year mortality statistics pulled from:
+
+[National registry of diseases office](https://www.nrdo.gov.sg/docs/librariesprovider3/default-document-library/scr-ar-2022_web-report6c6e8522-cf39-416f-9390-5fe903065927.pdf?sfvrsn=3712e8bb_1)
+
+## Model
+
+![](cancer_model_2.png)
+
+# Single Transition Matrix Model
+The following section's computations are based on a single probability throughout all years
+
+## Computing the probability of cancer incidence
+
+The statistics given are during a 5-year period, and thus only the aggregation is necessary
+```{r}
+# Using the LTR of 1 in 4 Singaporeans developing cancer in their lifetimes
+p_cancer_incidence <- 0.25
+# Probability of remaining healthy is is then 1-p
+p_remain_healthy <- 1 - p_cancer_incidence
+```
+
+## Computing the probability of cancer mortality
+Importing population data to get relative weights of age groups. Population data is imported from:
+
+[Department of Statistics Singapore, 2024](https://www.singstat.gov.sg/find-data/search-by-theme/population/geographic-distribution/latest-data)
+```{r}
+pop_2024 <- read_csv("respopagesex2024/respopagesex2024.csv")
+rel_age_weighting <- pop_2024 %>%
+  mutate(Age = ifelse(Age == "90_and_Over", "90", Age)) %>% 
+  mutate(Age = as.numeric(Age)) %>% 
+  filter(Age >= 60) %>% 
+  mutate(age_bracket = ifelse(Age <= 69, "60-69",
+                              ifelse(Age <= 79, "70-79",
+                                     "80+"))) %>% 
+  group_by(age_bracket) %>% 
+  summarise(total_per_age = sum(Pop)) %>% 
+  mutate(age_proportion = total_per_age/sum(total_per_age))
+
+rel_age_weighting
+```
+
+Weighting the percentage of the Age-standardised survival rate by relative population proportions
+```{r}
+asrs <- c(0.644, 0.571, 0.386)
+```
+
+In order to get the death probabilities for the group of 65 and above
+```{r}
+p_cancer_death <- 1 - weighted.mean(asrs, rel_age_weighting$age_proportion)
+```
+
+Assuming that the chance of getting cancer again in the next period after having gotten it this period is the same as a fresh start
+```{r}
+p_cancer_loop <- p_cancer_incidence
+```
+
+Probability of survival is then $1 - p_1 - p_2$
+```{r}
+p_cancer_survive <- 1 - p_cancer_loop - p_cancer_death
+```
+
+## Markov Chain Model
+
+Let the state space be represented by ${Healthy, Sick, Death} = {1,2,3}$
+Then the Markov chain matrix is given by:
+
+```{r}
+P <- t(matrix(c(p_remain_healthy, p_cancer_incidence, 0,
+           p_cancer_survive, p_cancer_loop, p_cancer_death,
+           0, 0, 1), ncol = 3))
+P
+```
+
+
+## Sanity Check
+
+Sum of rows need to be 1
+```{r}
+rowSums(P)
+```
+
+Starting state
+```{r}
+markov_ss <- t(c(1, 0 ,0))
+markov_ss
+```
+
+```{r}
+state_future <- markov_ss
+for (i in c(1:12))
+  {
+    state_future <- state_future %*% P
+}
+
+state_future
+```
+
+Time to absorption can be given by the following equations:
+![](time_to_absorption.png)
+
+```{r}
+A <- matrix(c(1 - p_remain_healthy, -p_cancer_survive, -p_cancer_incidence, 1 - p_cancer_loop), ncol = 2)
+b <- c(1, 1)
+result <- solve(A, b)
+result
+```
+
+
+It appears that this model is (unsurprisingly) unrealistic, since people are only expected to die after `r round(result[1] * 5, 2)` years from 60 years old. This is off from the average life expectancy by a little bit. Let's see if we can make the model more realistic
+
+# Evolving transition Matrix model
+The same data set gives us the probabilities and percentages by age buckets. Let's use those instead
+
+## Defining transition probabilities
+
+The transition probability of getting cancer can be left as it is, since it is the lifetime risk of getting cancer.
+The survival and death probabilities, however, will change
+```{r}
+# Cancer Death Probabilities by age bucket
+p_cancer_death_60 <- 1 - asrs[1]
+p_cancer_death_70 <- 1 - asrs[2]
+p_cancer_death_80 <- 1 - asrs[3]
+p_cancer_death_vector <- c(p_cancer_death_60, p_cancer_death_70, p_cancer_death_80)
+
+# Consequently, Survival Probabilities by age bucket
+p_cancer_survive_60 <- 1 - p_cancer_loop - p_cancer_death_60
+p_cancer_survive_70 <- 1 - p_cancer_loop - p_cancer_death_70
+p_cancer_survive_80 <- 1 - p_cancer_loop - p_cancer_death_80
+p_cancer_survive_vector <- c(p_cancer_survive_60, p_cancer_survive_70, p_cancer_survive_80)
+```
+
+
+## Creating the transition probability matrices
+
+Ages 60-69
+
+```{r}
+P_60 <- t(matrix(c(p_remain_healthy, p_cancer_incidence, 0,
+           p_cancer_survive_60, p_cancer_loop, p_cancer_death_60,
+           0, 0, 1), ncol = 3))
+P_60
+```
+
+Ages 70-79
+
+```{r}
+P_70 <- t(matrix(c(p_remain_healthy, p_cancer_incidence, 0,
+           p_cancer_survive_70, p_cancer_loop, p_cancer_death_70,
+           0, 0, 1), ncol = 3))
+P_70
+```
+
+Ages 80+
+
+```{r}
+P_80 <- t(matrix(c(p_remain_healthy, p_cancer_incidence, 0,
+           p_cancer_survive_80, p_cancer_loop, p_cancer_death_80,
+           0, 0, 1), ncol = 3))
+P_80
+```
+
+## Sanity Checks
+
+Probabilities of Matrices should add up to 1
+```{r}
+rowSums(P_60)
+rowSums(P_70)
+rowSums(P_80)
+```
+
+Running the probability sequence to see where we end up at 120 years (i=12)
+```{r}
+state_future <- markov_ss
+for (i in c(1:12))
+{
+  if (i <= 2)
+  {
+    state_future <- state_future %*% P_60
+  } else if (i <= 4)
+  {
+    state_future <- state_future %*% P_70
+  } else 
+  {
+    state_future <- state_future %*% P_80
+  }
+    
+}
+
+state_future
+```
+
+### Average time to absorption
+This will be an adhoc kind of thing. We will take the expected time to absorption for each Markov chain, then weight the average by the relative proportion of the number of years
+
+Time to absorption can be given by the following equations:
+![](time_to_absorption.png)
+
+Setting up the matrices of coefficients
+```{r}
+# 60-69 years old
+A_60 <- matrix(c(1 - p_remain_healthy, -p_cancer_survive_vector[1], -p_cancer_incidence, 1 - p_cancer_loop), ncol = 2)
+
+# 70-79
+A_70 <- matrix(c(1 - p_remain_healthy, -p_cancer_survive_vector[2], -p_cancer_incidence, 1 - p_cancer_loop), ncol = 2)
+
+# 80+
+A_80 <- matrix(c(1 - p_remain_healthy, -p_cancer_survive_vector[3], -p_cancer_incidence, 1 - p_cancer_loop), ncol = 2)
+```
+
+Solving the systems of equations
+```{r}
+result_ev <- c(solve(A_60, b)[1], solve(A_70, b)[1], solve(A_80, b)[1])
+result_ev
+```
+
+Getting the weighted average
+```{r}
+age_weights <- c(10/60, 10/60, 40/60)
+average_expected_life <- weighted.mean(result_ev, age_weights)
+average_expected_life
+```
+
+Thus, the expected remaining years from 60 is `r round(average_expected_life * 5, 2)`
+
+# Building a function that uses the probabilities of the model to calculate expected costs of cancer (Preferred Plan)
+
+The cost calculation will follow the following formula:
+
+$$ \sum BenefitNoRider =  \sum E[Cancer Costs] $$
+## Creating a cost vector
+The cancer cost will include both the cost of acute cancer treatment and the follow-up chemo therapy.
+
+Seedly has worked with the Singapore cancer society to estimate the costs of cancer. 
+
+[This is the link to the article](https://blog.seedly.sg/true-cost-cancer-treatment-singapore/)
+
+
+We assume here that the user has a preference for private healthcare providers. Thus, we will take the upper limit of all costs.
+
+Based on the information given, we are also assuming that the insurance has a S$3,000 deductible, and a 10% co-payment. 
+
+We will take S$200,000 as an estimate for cancer costs during a five year period
+
+```{r}
+cancer_costs_2025 <- c(0, 3000 + 0.1*200000, 0)
+```
+
+## Creating the for loop for loop to calculate the expected costs
+
+```{r}
+state_future %*% cancer_costs_2025
+```
+
+
+
+```{r}
+# Setting the initial state probabilities to (1,0,0)
+state_future <- markov_ss
+# Setting the sum of initial expected costs to 0
+sum_expected_costs <- 0
+# Initialising a vector of expected costs
+expected_costs <- c(0)
+# Setting Medical inflation to 5%
+inflation <- 0.05
+# Setting the initial cancer cost to the 2025 cancer cost
+cancer_costs <- cancer_costs_2025
+# For loop, each count of i represents 5 years
+for (i in c(1:12))
+{
+  # Increasing the cancer costs by inflation of 5% for 5 years
+  cancer_costs <- cancer_costs * (1+inflation)^5
+  
+  # Multiplying the initial vector by the appropriate transition matrix
+  if (i <= 2)
+  {
+    state_future <- state_future %*% P_60
+  } else if (i <= 4)
+  {
+    state_future <- state_future %*% P_70
+  } else 
+  {
+    state_future <- state_future %*% P_80
+  }
+  # Adding to the sum of expected costs the current state's expected costs
+  sum_expected_costs <- sum_expected_costs + state_future%*%cancer_costs
+  # Adding the expected cost to the expected cost vector
+  expected_costs[i+1] <- state_future%*%cancer_costs
+    
+}
+sum_expected_costs
+expected_costs
+```
+```{r}
+2800*5 + 2000*5 *11
+```
+
+
+```{r}
+costs_df <- data_frame("Age" = seq(60, 120, 5),
+           "Exp_Costs" = expected_costs,
+           "Sum_Exp_Costs" = cumsum(expected_costs),
+           "Rider_Saved" = c(0, seq(2800*5, 74000, 2000*5), rep(74000, 5)),
+           "Sum_Rider_Saved" = cumsum(Rider_Saved))
+costs_df
+```
+
+## Plotting the results
+```{r}
+costs_df_gg <- costs_df %>% 
+  pivot_longer(cols = c("Sum_Exp_Costs", "Sum_Rider_Saved"), names_to = "Sum_type", values_to = "Benefit_cost") %>% 
+  mutate(money_saved = Rider_Saved - Exp_Costs)
+costs_df_gg
+```
+
+
+```{r}
+p <- ggplot(data = costs_df_gg, mapping = aes(x = Age, y = Benefit_cost))
+
+p + geom_line(mapping = aes(colour = Sum_type)) +
+  scale_x_continuous(breaks = seq(60, 120, 5)) +
+  scale_y_continuous(labels = scales::dollar) +
+  scale_colour_manual(values = c("red4", "blue4"),
+                      labels = c("No Rider", "Rider")) +
+  labs(y = "Costs",
+       colour = "Cumulative Cost Type",
+       title = "Cost Comparison of Rider Vs No Rider Plan",
+       subtitle = "(Preferred Plan)",
+       caption = "*Rider Premiums taken from 2025 NTUC Income table,\nnot accounting for possible future inflation.") +
+  theme(legend.position = "bottom",
+        legend.key = element_blank())
+```
+
+## Saving Graph
+```{r}
+ggsave("preferred.jpg")
+```
+
+
+# Running the numbers for the advantage plan
+
+Creating the dataframe again
+```{r}
+costs_df <- data_frame("Age" = seq(60, 120, 5),
+           "Exp_Costs" = expected_costs,
+           "Sum_Exp_Costs" = cumsum(expected_costs),
+           "Rider_Saved" = c(0, 997, 1320, 0.4*1945 + .6*1649, 0.6*2083 + 0.4*2389, 0.6*2641 + 0.4*2983, 0.6*3151 + 0.4*3646, 0.6*3939 + 0.4*4245, 0.6*4455 + 0.4*4750, rep(4973, 4))*5,
+           "Sum_Rider_Saved" = cumsum(Rider_Saved))
+costs_df
+```
+
+```{r}
+costs_df_gg <- costs_df %>% 
+  pivot_longer(cols = c("Sum_Exp_Costs", "Sum_Rider_Saved"), names_to = "Sum_type", values_to = "Benefit_cost") %>% 
+  mutate(money_saved = Rider_Saved - Exp_Costs)
+costs_df_gg
+```
+
+```{r}
+p <- ggplot(data = costs_df_gg, mapping = aes(x = Age, y = Benefit_cost))
+
+p + geom_line(mapping = aes(colour = Sum_type)) +
+  scale_x_continuous(breaks = seq(60, 120, 5)) +
+  scale_y_continuous(labels = scales::dollar) +
+  scale_colour_manual(values = c("red4", "blue4"),
+                      labels = c("No Rider", "Rider")) +
+  labs(y = "Costs",
+       colour = "Cumulative Cost Type",
+       title = "Cost Comparison of Rider Vs No Rider Plan",
+       subtitle = "(Advantage Plan)",
+       caption = "*Rider Premiums taken from 2025 NTUC Income table,\nnot accounting for possible future inflation.\n**Expected Cancer Costs are unchanged from preferred plan") +
+  theme(legend.position = "bottom",
+        legend.key = element_blank())
+```
+
+```{r}
+ggsave("advantage.jpg")
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
